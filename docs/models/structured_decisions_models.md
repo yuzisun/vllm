@@ -27,6 +27,7 @@ used for classification and routing.
 | `Gemma4ForConditionalGeneration`        | T + I<sup>+</sup> + V + A<sup>*</sup> | `NextTokenStrategy`            | `generate`       | N/A               | `google/gemma-4-E2B-it`, etc.            |
 | `Gemma4UnifiedForConditionalGeneration` | T + I<sup>+</sup> + V + A             | `NextTokenStrategy`            | `generate`       | N/A               | `google/gemma-4-12B-it`, etc.            |
 | `Lfm2VlForConditionalGeneration`        | T + I<sup>+</sup>                     | `LiquidStrategy`               | `generate`       | N/A               | `LiquidAI/d1-3B`                         |
+| `PplxDeciderForSequenceClassification`  | T + I                                 | `PplxDeciderStrategy`          | `classify`       | Linear (`score`)  | `perplexity-ai/pplx-decider-v1.3`, etc.  |
 | `Qwen3_5ForConditionalGeneration`       | T + I<sup>E+</sup> + V<sup>E+</sup>   | `NextTokenStrategy`            | `generate`       | N/A               | `Qwen/Qwen3.5-0.8B`, etc.                |
 | `Qwen3_5MoeForConditionalGeneration`    | T + I<sup>E+</sup> + V<sup>E+</sup>   | `NextTokenStrategy`            | `generate`       | N/A               | `Qwen/Qwen3.5-35B-A3B`, etc.             |
 | `DiffusionGemmaForBlockDiffusion`       | T + I<sup>+</sup> + V<sup>+</sup>     | `DiffusionGemmaCanvasStrategy` | `generate`       | N/A               | `google/diffusiongemma-26B-A4B-it`, etc. |
@@ -431,3 +432,39 @@ vllm serve baselabs/mammoth-1
   `{"enable_thinking": false}`. On these models, `/v1/decisions` accepts score
   levels with the same label when their descriptions distinguish them. Duplicate
   level text returns 400.
+
+### pplx-decider
+
+The pplx-decider models have the layout of Decision 3.0, a Qwen3.5 backbone
+with an answer-code readout and a `decision_config.json`, plus a
+`joint_config.json` that declares their prompt protocol. vLLM detects the
+protocol and serves them as `PplxDeciderForSequenceClassification`:
+[`perplexity-ai/pplx-decider-v1.3`](https://huggingface.co/perplexity-ai/pplx-decider-v1.3)
+(27B) and
+[`perplexity-ai/pplx-decider-flash-v1.3`](https://huggingface.co/perplexity-ai/pplx-decider-flash-v1.3)
+(4B).
+
+```bash
+vllm serve perplexity-ai/pplx-decider-v1.3
+```
+
+- Each question is one read of the prompt the checkpoint's `pplx_decider`
+  runtime writes in its `separate` mode: the state, a separator, the question
+  with one line per option under an answer code, and the readout marker, which
+  ends the prompt. A question's probabilities are the softmax of its options'
+  code logits at the checkpoint's temperature, so picks and probabilities
+  match `Decider.decide()`. `confidence` and `usage` follow the definitions on
+  this page instead.
+- A choice can have up to 255 options and a score up to 255 levels. A JSON
+  state or option description is written as JSON text, and literal special
+  tokens in the request are neutralized, as the runtime does.
+- The full attention layers read the whole prompt in both directions, so
+  chunked prefill and prefix caching are off.
+- `instructions` returns 400, since the prompt is fixed.
+  `chat_template_kwargs` has no effect.
+- `images` are placed before the text and read at up to the checkpoint's
+  `max_pixels` (1.6 megapixels), shared by every question of the request.
+  `videos` return 400.
+- The runtime's `isolated` mode and `locate` questions are not supported.
+- `/classify` and `/pooling` return the raw logits of all 255 codes; only the
+  first codes, one per option, belong to a question.

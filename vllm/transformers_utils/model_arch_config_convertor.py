@@ -658,8 +658,9 @@ class Qwen3_5ModelArchConfigConvertor(ModelArchConfigConvertorBase):
             elif getattr(hf_config, "modeling_overrides", None) is not None:
                 hf_config.architectures = ["Qwen3_5ForSlotDecision"]
         elif getattr(hf_config, "architectures", None) == ["Qwen3_5Model"]:
-            # Decision 3.0 checkpoints are a bare backbone plus a code readout
-            # described by decision_config.json.
+            # Decision 3.0 and pplx-decider checkpoints are a bare backbone
+            # plus a code readout described by decision_config.json.
+            # pplx-decider adds a joint_config.json for its prompt protocol.
             model_path = hf_config.name_or_path
             if model_path and file_or_path_exists(
                 model_path, "decision_config.json", revision
@@ -668,6 +669,18 @@ class Qwen3_5ModelArchConfigConvertor(ModelArchConfigConvertorBase):
                 hf_config.decision_config = get_hf_file_to_dict(
                     "decision_config.json", model_path, revision
                 )
+                if file_or_path_exists(model_path, "joint_config.json", revision):
+                    joint = get_hf_file_to_dict(
+                        "joint_config.json", model_path, revision
+                    )
+                    if (
+                        isinstance(joint, dict)
+                        and joint.get("template") == "joint-chunked-readout-v1"
+                    ):
+                        hf_config.architectures = [
+                            "PplxDeciderForSequenceClassification"
+                        ]
+                        hf_config.joint_config = joint
         super().__init__(hf_config, hf_text_config, revision)
 
 
