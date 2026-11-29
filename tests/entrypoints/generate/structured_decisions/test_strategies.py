@@ -1068,6 +1068,76 @@ async def test_pplx_decider_reads_each_question_on_its_prompt(pplx_decider):
     assert response.usage.input_tokens == sum(len(ids) for ids in prompts)
 
 
+@pytest.fixture
+def pplx_decider_isolated(pplx_decider):
+    serving_, engine, tokenizer = pplx_decider
+    engine.model_config.hf_config.pplx_decider_mode = "isolated"
+
+    async def encode(prompt, params, request_id, **kwargs):
+        text = tokenizer.decode(prompt["prompt_token_ids"])
+        rows = []
+        for chunk in text.split("Question:\n")[1:]:
+            probs = D3_PROBS.get(chunk.split("\n", 1)[0], [1.0])
+            logits = torch.full((255,), 100.0)
+            logits[: len(probs)] = PPLX_TEMPERATURE * torch.tensor(probs).log()
+            rows.append(logits)
+        yield PoolingRequestOutput(
+            request_id,
+            PoolingOutput(torch.stack(rows)),
+            prompt["prompt_token_ids"],
+            0,
+            True,
+        )
+
+    engine.encode.side_effect = encode
+    strategy = PplxDeciderStrategy(
+        ReadContext(engine, serving_.strategy.context.online_renderer, None, "auto", {})
+    )
+    return serving(engine, strategy), engine, tokenizer
+
+
+@pytest.mark.asyncio
+async def test_pplx_decider_isolated_reads_every_question_in_one_sequence(
+    pplx_decider_isolated,
+):
+    serving, engine, tokenizer = pplx_decider_isolated
+    assert serving.strategy.num_requests([]) == 1
+    response = await serving.create_decision(StructuredDecisionRequest(**D3_REQUEST))
+    assert isinstance(response, StructuredDecisionResponse)
+
+    assert engine.encode.call_count == 1
+    (call,) = engine.encode.call_args_list
+    ids, params = call.args[0]["prompt_token_ids"], call.args[1]
+    marker = tokenizer.convert_tokens_to_ids("<|fim_suffix|>")
+    # The context and separator, then every question and its marker.
+    (text,) = _pplx_texts(engine, tokenizer)
+    assert text == (
+        PPLX_SYSTEM + "State:\nMy card was charged twice.<|fim_middle|>"
+        "Question:\nWhich team?\nOptions:\nA: billing: payments\n"
+        "B: shipping: deliveries\nC: x<|fim_suffix|>"
+        "Question:\nIs it urgent?\nOptions:\nA: No / false\nB: Yes / true"
+        "<|fim_suffix|>Question:\nChoose the best matching option.\nOptions:\n"
+        "A: calm\nB: annoyed\nC: furious<|fim_suffix|>"
+    )
+    # Read at each marker; the segments are the context and each block.
+    assert params.task == "token_classify" and params.use_activation is False
+    assert params.step_tag_id == marker
+    segments = params.extra_kwargs["pplx_decider_segments"]
+    assert len(segments) == 4 and sum(segments) == len(ids)
+    ends = [sum(segments[: i + 1]) for i in range(4)]
+    assert ids[ends[0] - 1] == tokenizer.convert_tokens_to_ids("<|fim_middle|>")
+    assert [ids[e - 1] for e in ends[1:]] == [marker] * 3
+
+    team = response.answers["team"]
+    assert team["probabilities"] == pytest.approx(
+        {"billing": 0.2, "shipping": 0.5, "x": 0.3}
+    )
+    assert response.answers["urgent"]["noul"] == pytest.approx(0.75)
+    assert response.answers["tone"]["score"] == pytest.approx(1.2)
+    # The shared sequence counts once.
+    assert response.usage.input_tokens == len(ids)
+
+
 @pytest.mark.asyncio
 async def test_pplx_decider_writes_the_request_as_given(pplx_decider):
     serving, engine, tokenizer = pplx_decider

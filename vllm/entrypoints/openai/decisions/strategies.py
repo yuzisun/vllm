@@ -49,7 +49,12 @@ from vllm.utils.math_utils import round_up
 from vllm.v1.core.sched.prefix_lm_scheduler import PREFIX_LM_LEN, prefix_lm_salt
 
 from . import slot_prompt
-from .pplx_decider_prompt import PplxDeciderPrompt, option_descriptions
+from .pplx_decider_prompt import (
+    MARKER,
+    SEPARATOR,
+    PplxDeciderPrompt,
+    option_descriptions,
+)
 from .question_types import (
     LABELS,
     QUESTION_TYPES,
@@ -1387,34 +1392,11 @@ class D3Strategy(ReadStrategy):
             raise StructuredDecisionError(
                 "this model reads a fixed prompt, so it takes no instructions"
             )
-        placeholders = [
-            modality
-            for modality in ("image", "video")
-            for _ in (media or {}).get(modality, ())
-        ]
+        placeholders = self._placeholders(media)
         prompts = [self._prompt(state, q, placeholders) for q in questions]
-
-        engine_inputs: list[EngineInput] = []
-        prompt_ids: list[list[int]] = []
-        if placeholders:
-            # The media come first, so every prompt starts with the same
-            # prefix, which ends at the last media placeholder.
-            split = prompts[0].rindex(self.VISION_END) + len(self.VISION_END)
-            prefix = prompts[0][:split]
-            if any(not p.startswith(prefix) for p in prompts):
-                raise StructuredDecisionError(
-                    "the questions' prompts do not share their media"
-                )
-            media_input = await self._render_media(prefix, media or {}, cache_salt)
-            for p in prompts:
-                ids = media_input["prompt_token_ids"] + self._tokens(p[split:])
-                engine_inputs.append({**media_input, "prompt_token_ids": ids})
-                prompt_ids.append(ids)
-        else:
-            prompt_ids = [self._tokens(p) for p in prompts]
-            engine_inputs = [
-                tokens_input(ids, cache_salt=cache_salt) for ids in prompt_ids
-            ]
+        engine_inputs, prompt_ids = await self._engine_inputs(
+            prompts, media, cache_salt
+        )
         for q, ids in zip(questions, prompt_ids):
             if len(ids) > self.max_model_len:
                 raise StructuredDecisionError(
@@ -1444,22 +1426,64 @@ class D3Strategy(ReadStrategy):
         logits = await asyncio.gather(
             *(read_one(n, inputs) for n, inputs in enumerate(engine_inputs))
         )
+        return [
+            self._question_read(q, code_logits, len(ids))
+            for q, ids, code_logits in zip(questions, prompt_ids, logits)
+        ]
 
-        reads = []
-        for q, ids, code_logits in zip(questions, prompt_ids, logits):
-            texts, order = self._options(q)
-            scaled = [v / self.temperature for v in code_logits[: len(texts)]]
-            probs = label_softmax(scaled)
-            reads.append(
-                QuestionRead(
-                    probs=[probs[i] for i in order],
-                    label_mass=1.0,
-                    argmax_is_label=True,
-                    input_tokens=len(ids),
-                    output_tokens=0,
+    @staticmethod
+    def _placeholders(media: Mapping[str, Sequence[str]] | None) -> list[str]:
+        return [
+            modality
+            for modality in ("image", "video")
+            for _ in (media or {}).get(modality, ())
+        ]
+
+    def _question_read(
+        self, q: Question, code_logits: Sequence[float], input_tokens: int
+    ) -> QuestionRead:
+        """A question's read from its raw code logits."""
+        texts, order = self._options(q)
+        scaled = [v / self.temperature for v in code_logits[: len(texts)]]
+        probs = label_softmax(scaled)
+        return QuestionRead(
+            probs=[probs[i] for i in order],
+            label_mass=1.0,
+            argmax_is_label=True,
+            input_tokens=input_tokens,
+            output_tokens=0,
+        )
+
+    async def _engine_inputs(
+        self,
+        prompts: Sequence[str],
+        media: Mapping[str, Sequence[str]] | None,
+        cache_salt: str | None,
+    ) -> tuple[list[EngineInput], list[list[int]]]:
+        """The engine inputs of `prompts` and their token ids, with the media
+        read once for all of them."""
+        engine_inputs: list[EngineInput] = []
+        prompt_ids: list[list[int]] = []
+        if self._placeholders(media):
+            # The media come first, so every prompt starts with the same
+            # prefix, which ends at the last media placeholder.
+            split = prompts[0].rindex(self.VISION_END) + len(self.VISION_END)
+            prefix = prompts[0][:split]
+            if any(not p.startswith(prefix) for p in prompts):
+                raise StructuredDecisionError(
+                    "the questions' prompts do not share their media"
                 )
-            )
-        return reads
+            media_input = await self._render_media(prefix, media or {}, cache_salt)
+            for p in prompts:
+                ids = media_input["prompt_token_ids"] + self._tokens(p[split:])
+                engine_inputs.append({**media_input, "prompt_token_ids": ids})
+                prompt_ids.append(ids)
+        else:
+            prompt_ids = [self._tokens(p) for p in prompts]
+            engine_inputs = [
+                tokens_input(ids, cache_salt=cache_salt) for ids in prompt_ids
+            ]
+        return engine_inputs, prompt_ids
 
 
 class PplxDeciderStrategy(D3Strategy):
@@ -1473,10 +1497,133 @@ class PplxDeciderStrategy(D3Strategy):
     def __init__(self, context: ReadContext):
         super().__init__(context)
         self.prompts = PplxDeciderPrompt(self.tokenizer, self.codes)
+        hf_config = context.engine_client.model_config.hf_config
+        # `isolated`: one sequence per request, read at every marker.
+        self.isolated = getattr(hf_config, "pplx_decider_mode", None) == "isolated"
+        self.separator_id = self._tokens(SEPARATOR)[0]
+        self.marker_id = self._tokens(MARKER)[0]
 
     def render_state(self, state: Any) -> str:
         # The runtime shows the state as given, so an empty state stays empty.
         return state_text(state)
+
+    def num_requests(self, questions: list[Question], joint: bool = False) -> int:
+        return 1 if self.isolated else len(questions)
+
+    async def read(
+        self,
+        questions: list[Question],
+        instructions: str | None,
+        state: str,
+        *,
+        request_id: str,
+        chat_template_kwargs: dict[str, Any] | None,
+        lora_request: LoRARequest | None,
+        priority: int,
+        cache_salt: str | None = None,
+        trace_headers: Mapping[str, str] | None = None,
+        media: Mapping[str, Sequence[str]] | None = None,
+    ) -> list[QuestionRead]:
+        if not self.isolated:
+            return await super().read(
+                questions,
+                instructions,
+                state,
+                request_id=request_id,
+                chat_template_kwargs=chat_template_kwargs,
+                lora_request=lora_request,
+                priority=priority,
+                cache_salt=cache_salt,
+                trace_headers=trace_headers,
+                media=media,
+            )
+        if instructions:
+            raise StructuredDecisionError(
+                "this model reads a fixed prompt, so it takes no instructions"
+            )
+        for q in questions:
+            self._options(q)
+        num_images = len(self._placeholders(media))
+
+        async def tokenize(
+            part: list[int],
+        ) -> list[tuple[list[int], EngineInput, list[int]]]:
+            try:
+                prompt = self.prompts.isolated_prompt(
+                    state,
+                    [
+                        (questions[i].type.name, *reversed(self._raw(questions[i])))
+                        for i in part
+                    ],
+                    num_images=num_images,
+                )
+            except ValueError as e:
+                raise StructuredDecisionError(str(e)) from e
+            (engine_input,), (ids,) = await self._engine_inputs(
+                [prompt], media, cache_salt
+            )
+            if len(ids) <= self.max_model_len:
+                return [(part, engine_input, ids)]
+            # As the runtime: bisect the questions, each part with the state.
+            if len(part) == 1:
+                qid = questions[part[0]].id
+                raise StructuredDecisionError(
+                    f"question {qid!r}: the prompt has {len(ids)} tokens, more "
+                    f"than max_model_len={self.max_model_len}; nothing is truncated"
+                )
+            middle = len(part) // 2
+            return await tokenize(part[:middle]) + await tokenize(part[middle:])
+
+        sequences = await tokenize(list(range(len(questions))))
+
+        async def read_one(
+            n: int, part: list[int], engine_input: EngineInput, ids: list[int]
+        ) -> list[list[float]]:
+            # The context ends at the separator; each block at its marker.
+            markers = [i for i, t in enumerate(ids) if t == self.marker_id]
+            context = ids.index(self.separator_id) + 1
+            if len(markers) != len(part) or ids.count(self.separator_id) != 1:
+                raise StructuredDecisionError("the prompt's markers do not match")
+            ends = [context] + [m + 1 for m in markers]
+            segments = [b - a for a, b in zip([0] + ends[:-1], ends)]
+            params = PoolingParams(
+                task="token_classify",
+                use_activation=False,
+                step_tag_id=self.marker_id,
+                extra_kwargs={"pplx_decider_segments": segments},
+            )
+            result = None
+            async for result in self.context.engine_client.encode(  # noqa: B007
+                engine_input,
+                params,
+                f"{request_id}-{n}",
+                lora_request=lora_request,
+                trace_headers=trace_headers,
+                priority=priority,
+            ):
+                pass
+            if result is None or result.error is not None:
+                message = None if result is None else result.error.message
+                raise ValueError(f"Failed to score the questions: {message}")
+            data = result.outputs.data
+            if data.shape[0] != len(part):
+                raise ValueError("Failed to score the questions: missing readouts")
+            return data.tolist()
+
+        logits = await asyncio.gather(
+            *(
+                read_one(n, part, engine_input, ids)
+                for n, (part, engine_input, ids) in enumerate(sequences)
+            )
+        )
+        reads: list[QuestionRead | None] = [None] * len(questions)
+        for (part, _, ids), rows in zip(sequences, logits):
+            for j, (i, row) in enumerate(zip(part, rows)):
+                # The sequence's tokens count once, with its first question.
+                reads[i] = self._question_read(
+                    questions[i], row, len(ids) if j == 0 else 0
+                )
+        return [read for read in reads if read is not None]
 
     @staticmethod
     def _raw(q: Question) -> tuple[Any, Any]:

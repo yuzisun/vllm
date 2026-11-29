@@ -29,15 +29,15 @@ JOINT = {
 }
 
 
-def _model_config(decision, joint=JOINT) -> SimpleNamespace:
+def _model_config(decision, joint=JOINT, **extra) -> SimpleNamespace:
     text_config = SimpleNamespace()
     hf_config = SimpleNamespace(
-        decision_config=decision, joint_config=joint, text_config=text_config
+        decision_config=decision, joint_config=joint, text_config=text_config, **extra
     )
     return SimpleNamespace(
         hf_config=hf_config,
         hf_text_config=text_config,
-        pooler_config=SimpleNamespace(use_activation=None),
+        pooler_config=SimpleNamespace(use_activation=None, tok_pooling_type=None),
     )
 
 
@@ -51,6 +51,23 @@ def test_pplx_decider_contract() -> None:
     assert model_config.hf_text_config.is_causal is False
     assert model_config.hf_config.id2label == dict(enumerate(CODES))
     assert model_config.pooler_config.use_activation is False
+    # Separate mode by default: nothing is read per token.
+    assert model_config.pooler_config.tok_pooling_type is None
+
+
+def test_pplx_decider_isolated_mode() -> None:
+    model_config = _model_config(DECISION, pplx_decider_mode="isolated")
+    PplxDeciderForSequenceClassificationConfig.verify_and_update_model_config(
+        model_config
+    )
+    # One readout per question marker.
+    assert model_config.pooler_config.tok_pooling_type == "STEP"
+    assert model_config.hf_config.is_causal is False
+
+    with pytest.raises(ValueError, match="pplx_decider_mode"):
+        PplxDeciderForSequenceClassificationConfig.verify_and_update_model_config(
+            _model_config(DECISION, pplx_decider_mode="joint")
+        )
 
 
 @pytest.mark.parametrize(

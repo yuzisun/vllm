@@ -1794,6 +1794,18 @@ class PplxDeciderForSequenceClassificationConfig(Qwen3_5ForConditionalGeneration
                 f"unsupported joint_config.json {found!r}; vLLM reads {protocol!r}"
             )
         apply_code_readout_contract(model_config, decision, is_causal=False)
+        # `separate` (default): one sequence per question, read at its last
+        # token. `isolated` (opt in through hf_overrides): one sequence per
+        # request, read at every question's marker (STEP pooling).
+        mode = getattr(hf_config, "pplx_decider_mode", "separate")
+        if mode not in ("separate", "isolated"):
+            raise ValueError(
+                f"pplx_decider_mode must be 'separate' or 'isolated', not {mode!r}"
+            )
+        if mode == "isolated":
+            pooler_config = model_config.pooler_config
+            assert pooler_config is not None
+            pooler_config.tok_pooling_type = "STEP"
 
 
 class Qwen3_5ForSlotDecisionConfig(Qwen3_5ForConditionalGenerationConfig):

@@ -13,6 +13,10 @@ the marker is the last token and LAST pooling reads it. Literal special tokens
 in user text are neutralized, so user text cannot produce a marker, a separator
 or a chat-template token. Because added tokens split the text before BPE, the
 prompt can be tokenized as one string and gives the reference's chunked ids.
+
+The `isolated` layout writes one sequence per request, the context and its
+separator, then every question and its marker, as the runtime's
+`Encoder.plan(request, None, "isolated")`.
 """
 
 import json
@@ -134,4 +138,21 @@ class PplxDeciderPrompt:
             + SEPARATOR
             + self.question(kind, criteria, instructions)
             + MARKER
+        )
+
+    def isolated_prompt(
+        self,
+        state: Any,
+        questions: Sequence[tuple[str, Any, Any]],
+        num_images: int = 0,
+    ) -> str:
+        """One sequence for `questions` ((kind, criteria, instructions) each):
+        the context and separator, then each question and its marker."""
+        return (
+            self.context(state, num_images)
+            + SEPARATOR
+            + "".join(
+                self.question(kind, criteria, instructions) + MARKER
+                for kind, criteria, instructions in questions
+            )
         )

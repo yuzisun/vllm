@@ -11,10 +11,15 @@ and the last-token classify head are Decision 3.0's. Images are read at up to
 the `max_pixels` of the checkpoint's `decision_config.json`; the checkpoints
 were not trained on video, which `PplxDeciderStrategy` does not accept.
 `PplxDeciderForSequenceClassificationConfig` applies the checkpoint's contract.
+
+With `--hf-overrides '{"pplx_decider_mode": "isolated"}'` the model also runs
+the checkpoint's `isolated` layout, one sequence per request read at each
+question's marker; see `pplx_decider_isolated`.
 """
 
 from transformers.models.qwen3_vl import Qwen3VLProcessor
 
+from vllm.config import VllmConfig
 from vllm.multimodal import MULTIMODAL_REGISTRY
 
 from .d3 import D3ForSequenceClassification, D3ProcessingInfo
@@ -45,4 +50,15 @@ class PplxDeciderProcessingInfo(D3ProcessingInfo):
     dummy_inputs=Qwen3VLDummyInputsBuilder,
 )
 class PplxDeciderForSequenceClassification(D3ForSequenceClassification):
-    pass
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
+        super().__init__(vllm_config=vllm_config, prefix=prefix)
+        hf_config = vllm_config.model_config.hf_config
+        if getattr(hf_config, "pplx_decider_mode", "separate") == "isolated":
+            # The model runner asks the model for its state class.
+            self.get_model_state_cls = _isolated_model_state_cls
+
+
+def _isolated_model_state_cls():
+    from .pplx_decider_isolated import PplxDeciderIsolatedModelState
+
+    return PplxDeciderIsolatedModelState
