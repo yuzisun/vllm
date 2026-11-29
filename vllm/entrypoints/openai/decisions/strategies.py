@@ -49,6 +49,7 @@ from vllm.utils.math_utils import round_up
 from vllm.v1.core.sched.prefix_lm_scheduler import PREFIX_LM_LEN, prefix_lm_salt
 
 from . import slot_prompt
+from .pplx_decider_prompt import PplxDeciderPrompt, option_descriptions
 from .question_types import (
     LABELS,
     QUESTION_TYPES,
@@ -1461,6 +1462,62 @@ class D3Strategy(ReadStrategy):
         return reads
 
 
+class PplxDeciderStrategy(D3Strategy):
+    """pplx-decider code-readout models. The same reads as Decision 3.0, one
+    classify read per question scored by the checkpoint's code readout, on the
+    prompt the checkpoint's `pplx_decider` runtime writes (see
+    `pplx_decider_prompt`). The checkpoints read images, not video."""
+
+    modalities = frozenset({"image"})
+
+    def __init__(self, context: ReadContext):
+        super().__init__(context)
+        self.prompts = PplxDeciderPrompt(self.tokenizer, self.codes)
+
+    def render_state(self, state: Any) -> str:
+        # The runtime shows the state as given, so an empty state stays empty.
+        return state_text(state)
+
+    @staticmethod
+    def _raw(q: Question) -> tuple[Any, Any]:
+        """The question's instructions and criteria as sent. /v1/decisions
+        builds questions from its own schema, so rebuild them from the options."""
+        if q.raw is not None:
+            return q.raw
+        if q.type.name == "choice":
+            criteria: Any = {o.name: o.description for o in q.options}
+        elif q.type.name == "score":
+            criteria = [o.name for o in q.options]
+        else:
+            yes, no = q.options
+            criteria = {"true": yes.description, "false": no.description}
+        return q.instructions or None, criteria
+
+    def _options(self, q: Question) -> tuple[list[str], list[int]]:
+        kind = q.type.name
+        if kind not in ("choice", "noul", "score"):
+            raise StructuredDecisionError(
+                f"question {q.id!r}: this model does not answer {kind!r} questions"
+            )
+        if kind == "choice" and any(not o.name for o in q.options):
+            raise StructuredDecisionError(
+                f"question {q.id!r}: option names must be non-empty"
+            )
+        texts = [str(t) for t in option_descriptions(kind, self._raw(q)[1])]
+        # The prompt lists noul's false option first; `q.options` is (yes, no).
+        order = [1, 0] if kind == "noul" else list(range(len(texts)))
+        return texts, order
+
+    def _prompt(self, state: str, q: Question, media: Sequence[str]) -> str:
+        instructions, criteria = self._raw(q)
+        try:
+            return self.prompts.prompt(
+                state, q.type.name, criteria, instructions, num_images=len(media)
+            )
+        except ValueError as e:
+            raise StructuredDecisionError(f"question {q.id!r}: {e}") from e
+
+
 class SlotLMStrategy(NextTokenStrategy):
     """Slot-readout models: one PrefixLM request per question on `slot_prompt`."""
 
@@ -1640,6 +1697,7 @@ READ_STRATEGIES: dict[str, type[ReadStrategy]] = {
     "ClefFlashForJointSchema": ClefFlashStrategy,
     "ClefOmniForJointSchema": JointSchemaStrategy,
     "D3ForSequenceClassification": D3Strategy,
+    "PplxDeciderForSequenceClassification": PplxDeciderStrategy,
     "Gemma4ForCausalLM": NextTokenStrategy,
     "Gemma4ForConditionalGeneration": NextTokenStrategy,
     "Gemma4UnifiedForConditionalGeneration": NextTokenStrategy,

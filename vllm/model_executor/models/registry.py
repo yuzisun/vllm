@@ -336,6 +336,10 @@ _SEQUENCE_CLASSIFICATION_MODELS = {
         "nemotron_vl",
         "LlamaNemotronVLForSequenceClassification",
     ),
+    "PplxDeciderForSequenceClassification": (
+        "pplx_decider",
+        "PplxDeciderForSequenceClassification",
+    ),
     "ShieldGemma2ForImageClassification": (
         "shieldgemma2",
         "ShieldGemma2ForImageClassification",

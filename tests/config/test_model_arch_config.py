@@ -133,6 +133,46 @@ def test_qwen35_decision_config_selects_d3(tmp_path, has_decision_config, archit
         assert not hasattr(config, "decision_config")
 
 
+@pytest.mark.parametrize(
+    ("template", "expected"),
+    [
+        ("joint-chunked-readout-v1", "PplxDeciderForSequenceClassification"),
+        ("some-other-template", "D3ForSequenceClassification"),
+        (None, "D3ForSequenceClassification"),
+    ],
+)
+def test_qwen35_joint_config_selects_pplx_decider(tmp_path, template, expected):
+    """A decision checkpoint whose joint_config.json declares pplx-decider's
+    prompt protocol selects pplx-decider; any other stays Decision 3.0."""
+    from transformers import Qwen3_5Config
+
+    decision_config = {
+        "format_version": 2,
+        "codes": ["A", "B"],
+        "token_ids": [32, 33],
+        "attention_mode": "noncausal_full_attention",
+        "temperature": 1.25,
+    }
+    joint_config = {"version": 4, "template": template}
+    (tmp_path / "decision_config.json").write_text(json.dumps(decision_config))
+    if template is not None:
+        (tmp_path / "joint_config.json").write_text(json.dumps(joint_config))
+    config = Qwen3_5Config(architectures=["Qwen3_5Model"])
+    config.name_or_path = str(tmp_path)
+    model_config = SimpleNamespace(
+        hf_config=config,
+        hf_text_config=config.text_config,
+        _supports_multimodal_for_mm_prefix=lambda: True,
+    )
+    converted = ModelConfig.get_model_arch_config(model_config)
+    assert converted.architectures == [expected]
+    assert config.decision_config == decision_config
+    if expected == "PplxDeciderForSequenceClassification":
+        assert config.joint_config == joint_config
+    else:
+        assert not hasattr(config, "joint_config")
+
+
 def _assert_model_arch_config(model_config, expected: dict):
     """Assert model_arch_config matches expected values."""
     model_arch_config = model_config.model_arch_config

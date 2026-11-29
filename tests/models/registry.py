@@ -776,6 +776,11 @@ _SEQUENCE_CLASSIFICATION_EXAMPLE_MODELS = {
     "ModernBertForSequenceClassification": _HfExamplesInfo(
         "Alibaba-NLP/gte-reranker-modernbert-base"
     ),
+    "PplxDeciderForSequenceClassification": _HfExamplesInfo(
+        "perplexity-ai/pplx-decider-flash-v1.3",
+        extras={"pplx-decider": "perplexity-ai/pplx-decider-v1.3"},
+        max_model_len=4096,
+    ),
     "RobertaForSequenceClassification": _HfExamplesInfo(
         "cross-encoder/quora-roberta-base"
     ),
