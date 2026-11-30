@@ -532,7 +532,10 @@ class PplxDeciderIsolatedModelState(EncoderOnlyModelState):
                 f"request {new_req_data.req_id}: segments {segments} do not "
                 f"cover its {None if ids is None else len(ids)} prompt tokens"
             )
-        self.segments[new_req_data.req_id] = segments
+        # With one question the isolated computation is the plain noncausal
+        # one, so the request keeps the standard kernels.
+        if len(segments) > 2:
+            self.segments[new_req_data.req_id] = segments
 
     def remove_request(self, req_id: str) -> None:
         super().remove_request(req_id)
